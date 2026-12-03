@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 require 'json'
 require 'base64'
+require 'digest'
 require 'open3'
 require 'krane/kubectl'
 
@@ -15,7 +16,9 @@ module Krane
     EJSON_SECRET_KEY = "kubernetes_secrets"
     EJSON_SECRETS_FILE = "secrets.ejson"
     EJSON_KEYS_SECRET = "ejson-keys"
-
+    EJSON_V2_PUBLIC_KEY_PREFIX = "v2:"
+    EJSON_V2_KEY_ID_PREFIX = "ejv2-"
+    EJSON_V2_PUBLIC_KEY_BYTES = 1665
     delegate :namespace, :context, :logger, to: :@task_config
 
     def initialize(task_config:, ejson_keys_secret:, ejson_file:, statsd_tags:, selector: nil)
@@ -68,6 +71,24 @@ module Krane
 
     def public_key
       encrypted_ejson["_public_key"]
+    end
+
+    def key_id
+      @key_id ||= begin
+        key = public_key
+        if key.is_a?(String) && key.start_with?(EJSON_V2_PUBLIC_KEY_PREFIX)
+          raw = Base64.strict_decode64(key.delete_prefix(EJSON_V2_PUBLIC_KEY_PREFIX))
+          unless raw.bytesize == EJSON_V2_PUBLIC_KEY_BYTES
+            raise EjsonSecretError,
+              "Invalid v2 _public_key length (#{raw.bytesize} bytes, expected #{EJSON_V2_PUBLIC_KEY_BYTES})"
+          end
+          "#{EJSON_V2_KEY_ID_PREFIX}#{Digest::SHA384.hexdigest(raw)}"
+        else
+          key
+        end
+      rescue ArgumentError
+        raise EjsonSecretError, "Invalid base64 in v2 _public_key"
+      end
     end
 
     def private_key
@@ -126,7 +147,7 @@ module Krane
       return unless File.exist?(@ejson_file)
 
       Dir.mktmpdir("ejson_keydir") do |key_dir|
-        File.write(File.join(key_dir, public_key), private_key)
+        File.write(File.join(key_dir, key_id), private_key)
         decrypted = decrypt_ejson(key_dir)
         yield decrypted
       end
@@ -145,11 +166,10 @@ module Krane
     end
 
     def fetch_private_key_from_secret
-      encoded_private_key = @ejson_keys_secret["data"][public_key]
+      encoded_private_key = @ejson_keys_secret["data"][key_id]
       unless encoded_private_key
-        raise EjsonSecretError, "Private key for #{public_key} not found in #{EJSON_KEYS_SECRET} secret"
+        raise EjsonSecretError, "Private key for #{key_id} not found in #{EJSON_KEYS_SECRET} secret"
       end
-
       Base64.decode64(encoded_private_key)
     rescue Kubectl::ResourceNotFoundError
       raise EjsonSecretError, "Secret/#{EJSON_KEYS_SECRET} is required to decrypt EJSON and could not be found"
