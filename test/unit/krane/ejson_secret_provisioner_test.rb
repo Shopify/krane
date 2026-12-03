@@ -130,6 +130,82 @@ class EjsonSecretProvisionerTest < Krane::TestCase
     refute_empty(provisioner.resources)
   end
 
+  def test_v2_public_key_derives_sha384_key_id_for_lookup_and_keydir
+    raw_v2_pubkey = "\x42" * Krane::EjsonSecretProvisioner::EJSON_V2_PUBLIC_KEY_BYTES
+    v2_pubkey = "v2:#{Base64.strict_encode64(raw_v2_pubkey)}"
+    v2_key_id = "ejv2-#{Digest::SHA384.hexdigest(raw_v2_pubkey)}"
+    v2_seed = "139d5c2a30901dd8ae186be582ccc0a882c16f8e0bb5429884dbc7296e80669e"
+
+    ejson_doc = {
+      "_public_key" => v2_pubkey,
+      "kubernetes_secrets" => {
+        "v2-secret" => {
+          "_type" => "Opaque",
+          "data" => { "token" => "EJ[2:00000000000000000000000000000000:0:AAAA]" },
+        },
+      },
+    }.to_json
+    decrypted_doc = {
+      "_public_key" => v2_pubkey,
+      "kubernetes_secrets" => {
+        "v2-secret" => {
+          "_type" => "Opaque",
+          "data" => { "token" => "decrypted-v2-value" },
+        },
+      },
+    }.to_json
+
+    seen_key_file = nil
+    seen_key_contents = nil
+    Open3.expects(:capture3).with do |env, bin, cmd, path|
+      key_file = File.join(env['EJSON_KEYDIR'], v2_key_id)
+      seen_key_file = File.exist?(key_file)
+      seen_key_contents = File.read(key_file) if seen_key_file
+      bin == 'ejson' && cmd == 'decrypt' && path.end_with?('secrets.ejson')
+    end.returns([decrypted_doc, "", stub(success?: true)])
+
+    stub_server_dry_run_version_request(attempts: 2)
+    stub_server_dry_run_validation_request
+
+    with_ejson_file(ejson_doc) do |target_dir|
+      resources = build_provisioner(
+        target_dir,
+        ejson_keys_secret: dummy_ejson_secret(v2_key_id => v2_seed)
+      ).resources
+      assert(seen_key_file, "Expected keydir to contain file named #{v2_key_id}")
+      assert_equal(v2_seed, seen_key_contents)
+      assert_equal(1, resources.length)
+      assert_equal("v2-secret", resources.first.name)
+    end
+  end
+
+  def test_v2_missing_key_id_reports_derived_key_id
+    raw_v2_pubkey = "\x11" * Krane::EjsonSecretProvisioner::EJSON_V2_PUBLIC_KEY_BYTES
+    v2_pubkey = "v2:#{Base64.strict_encode64(raw_v2_pubkey)}"
+    v2_key_id = "ejv2-#{Digest::SHA384.hexdigest(raw_v2_pubkey)}"
+
+    with_ejson_file({ "_public_key" => v2_pubkey }.to_json) do |target_dir|
+      msg = "Private key for #{v2_key_id} not found in ejson-keys secret"
+      assert_raises_message(Krane::EjsonSecretError, msg) do
+        build_provisioner(target_dir, ejson_keys_secret: dummy_ejson_secret({})).resources
+      end
+    end
+  end
+
+  def test_v2_invalid_public_key_raises_ejson_secret_error
+    with_ejson_file({ "_public_key" => "v2:not!valid!base64" }.to_json) do |target_dir|
+      assert_raises_message(Krane::EjsonSecretError, /Invalid base64 in v2 _public_key/) do
+        build_provisioner(target_dir, ejson_keys_secret: dummy_ejson_secret({})).resources
+      end
+    end
+
+    with_ejson_file({ "_public_key" => "v2:#{Base64.strict_encode64('short')}" }.to_json) do |target_dir|
+      assert_raises_message(Krane::EjsonSecretError, /Invalid v2 _public_key length/) do
+        build_provisioner(target_dir, ejson_keys_secret: dummy_ejson_secret({})).resources
+      end
+    end
+  end
+
   private
 
   def stub_server_dry_run_validation_request(attempts: 3)
