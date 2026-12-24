@@ -3,6 +3,21 @@
 require 'test_helper'
 
 class TemplateSetsTest < Krane::TestCase
+  class DeserializationProbe
+    class << self
+      attr_accessor :revived
+    end
+
+    def init_with(_coder)
+      self.class.revived += 1
+    end
+  end
+
+  def setup
+    super
+    DeserializationProbe.revived = 0
+  end
+
   def test_valid_template_sets_is_valid
     template_paths = [
       fixture_path("hello-cloud"),
@@ -83,6 +98,88 @@ class TemplateSetsTest < Krane::TestCase
       end
     end
     assert_equal(file_names.count, 1)
+  end
+
+  def test_with_resource_definitions_refuses_ruby_object_tags
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "tagged.yml")
+      File.write(path, <<~YAML)
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: tagged
+        data: !ruby/object:#{DeserializationProbe.name}
+          key: value
+      YAML
+
+      template_sets = template_sets_from_paths(path)
+      err = assert_raises(Krane::InvalidTemplateError) do
+        template_sets.with_resource_definitions { |_| }
+      end
+
+      assert_equal(0, DeserializationProbe.revived)
+      assert_match(/Tried to load unspecified class: #{Regexp.escape(DeserializationProbe.name)}/, err.message)
+    end
+  end
+
+  def test_with_resource_definitions_refuses_tag_directive_ruby_objects
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "tag_directive.yml")
+      File.write(path, <<~YAML)
+        %TAG ! !ruby/object:
+        ---
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: tagged
+        data: !#{DeserializationProbe.name}
+          key: value
+      YAML
+
+      template_sets = template_sets_from_paths(path)
+      err = assert_raises(Krane::InvalidTemplateError) do
+        template_sets.with_resource_definitions { |_| }
+      end
+
+      assert_equal(0, DeserializationProbe.revived)
+      assert_match(/Tried to load unspecified class: #{Regexp.escape(DeserializationProbe.name)}/, err.message)
+    end
+  end
+
+  def test_with_resource_definitions_allows_plain_scalars_and_aliases
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "multi.yml")
+      File.write(path, <<~YAML)
+        ---
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: first
+          labels: &labels
+            app: web
+        data:
+          listen: :8080
+          since: 2024-01-01
+          at: 2024-01-01T00:00:00Z
+          copied_labels: *labels
+        ---
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: !!str second
+      YAML
+
+      template_sets = template_sets_from_paths(path)
+      docs = []
+      template_sets.with_resource_definitions { |doc| docs << doc }
+
+      assert_equal(2, docs.size)
+      assert_equal(:"8080", docs[0]["data"]["listen"])
+      assert_equal(Date.new(2024, 1, 1), docs[0]["data"]["since"])
+      assert_kind_of(Time, docs[0]["data"]["at"])
+      assert_equal({ "app" => "web" }, docs[0]["data"]["copied_labels"])
+      assert_equal("second", docs[1]["metadata"]["name"])
+    end
   end
 
   private

@@ -2,8 +2,19 @@
 require 'test_helper'
 
 class RendererTest < Krane::TestCase
+  class DeserializationProbe
+    class << self
+      attr_accessor :revived
+    end
+
+    def init_with(_coder)
+      self.class.revived += 1
+    end
+  end
+
   def setup
     super
+    DeserializationProbe.revived = 0
     SecureRandom.stubs(:hex).returns("aaaa")
     @renderer = Krane::Renderer.new(
       current_sha: "12345678",
@@ -145,6 +156,38 @@ class RendererTest < Krane::TestCase
     EOY
     actual = YAML.dump(YAML.safe_load(render("deployment_id.yml.erb")))
     assert_equal(expected, actual)
+  end
+
+  def test_render_partial_refuses_ruby_object_tags
+    Dir.mktmpdir do |dir|
+      partials_dir = File.join(dir, "partials")
+      FileUtils.mkdir_p(partials_dir)
+      File.write(File.join(partials_dir, "tagged.yml.erb"), <<~YAML)
+        key: !ruby/object:#{DeserializationProbe.name}
+          value: 1
+      YAML
+      template_path = File.join(dir, "configmap.yml.erb")
+      template = <<~YAML
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: from-partial
+        data: <%= partial "tagged" %>
+      YAML
+      File.write(template_path, template)
+
+      renderer = Krane::Renderer.new(
+        current_sha: "12345678",
+        template_dir: dir,
+        logger: logger,
+      )
+      err = assert_raises(Krane::InvalidTemplateError) do
+        renderer.render_template("configmap.yml.erb", template)
+      end
+
+      assert_equal(0, DeserializationProbe.revived)
+      assert_match(/Tried to load unspecified class: #{Regexp.escape(DeserializationProbe.name)}/, err.message)
+    end
   end
 
   private

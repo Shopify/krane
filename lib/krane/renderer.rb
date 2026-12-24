@@ -4,6 +4,7 @@ require 'erb'
 require 'securerandom'
 require 'yaml'
 require 'json'
+require 'krane/safe_yaml'
 
 module Krane
   class Renderer
@@ -67,7 +68,7 @@ module Krane
       return expanded_template unless docs.children.one? && docs.children.first.implicit
       # Make sure indentation isn't a problem by producing a single line of parseable YAML.
       # Note that JSON is a subset of YAML.
-      JSON.generate(docs.children.first.to_ruby)
+      JSON.generate(SafeYAML.load_document(docs.children.first))
     rescue PartialNotFound => err
       # get the filename from the first parent, not the missing partial itself
       raise err if err.filename == partial
