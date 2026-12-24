@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 require 'krane/delayed_exceptions'
 require 'krane/ejson_secret_provisioner'
+require 'krane/safe_yaml'
 
 module Krane
   class TemplateSets
@@ -78,7 +79,7 @@ module Krane
       def templates(filename:, raw:)
         file_content = File.read(File.join(@template_dir, filename))
         rendered_content = @renderer ? @renderer.render_template(filename, file_content) : file_content
-        YAML.load_stream(rendered_content, filename: "<rendered> #{filename}") do |doc|
+        SafeYAML.load_stream(rendered_content, filename: "<rendered> #{filename}") do |doc|
           next if doc.blank?
           unless doc.is_a?(Hash)
             raise InvalidTemplateError.new("Template is not a valid Kubernetes manifest",
@@ -90,7 +91,7 @@ module Krane
       rescue InvalidTemplateError => err
         err.filename ||= filename
         raise err
-      rescue Psych::SyntaxError => err
+      rescue Psych::Exception => err
         raise InvalidTemplateError.new(err.message, filename: filename, content: rendered_content)
       end
     end
